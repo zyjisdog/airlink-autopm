@@ -39,11 +39,11 @@ eff <  80   且当前是 4 档    -> 降到 2 档
 
 | 文件 | 用途 |
 |------|------|
-| `autopm.py` | 主循环：取两边读数、判定档位、下发指令、写日志 |
+| `autopm.py` | 一次运行 = 一个控制周期：取两边读数、判定档位、下发指令、写状态与日志 |
 | `c352.py` | 352 云端协议实现（登录签名、TCP 控制通道、帧编解码） |
 | `login.py` | 一次性短信登录，把 token 写进 `config.json` |
 | `discover_device.py` | 一次性取出净化器的 `mac` / `authCode` / `companyCode` / `deviceType` |
-| `install_task.ps1` | 注册 Windows 计划任务（含看门狗设置） |
+| `install_task.ps1` | 可选：没有 Cindy 时用 Windows 计划任务兜底 |
 | `config.example.json` | 配置模板 |
 
 ## 部署
@@ -86,26 +86,68 @@ python discover_device.py
 
 `privkey.hex` 已在 `.gitignore` 里，不要提交它——它是厂商的凭据，不属于这个仓库。
 
-**4. 跑起来 / 装成常驻任务**
+**4. 交给 Cindy 的自动化调度器（推荐）**
 
-```powershell
-python autopm.py                                   # 前台试跑
-powershell -ExecutionPolicy Bypass -File install_task.ps1   # 后台常驻
+`autopm.py` 一次运行只跑一个周期就退出，所以不需要常驻进程，交给 Cindy 内置的自动化调度器即可（纯脚本模式，零 token）。在 Cindy 里建一条自动化，或用命令行等价配置：
+
+| 字段 | 值 |
+|------|-----|
+| 执行方式 | 脚本（`executionMode: script`），不启动 Agent |
+| 命令 | `<python.exe> autopm.py --once --cindy` |
+| 工作目录 | 本仓库所在目录 |
+| 周期 | 每 1 分钟（`intervalMs: 60000`），下一次在上一次跑完后计时 |
+| 超时 | 110000 ms |
+| 需要的能力 | 无（`capabilities: []`，脚本自己访问网络，不向宿主要权限） |
+
+跑一次大约 1–3 秒，`--cindy` 会按 `cindy-script/1` 协议在 stdout 输出一行完成帧，摘要（两边读数、当前档位、是否发生了调档）会出现在 Cindy 的自动化运行记录里，例如：
+
+```
+pm25 bohu=108 purifier=64 eff=108 follow=yes | purifier on=1 gear=4 mode=4   gear2 -> gear4
 ```
 
-日志在本目录 `autopm.log`。
+失败时脚本以非零码退出并把原因写进 stderr，调度器会把这一轮标记为失败，不需要额外的看门狗。
+
+日志仍然写在本目录的 `autopm.log`。
+
+**5. 没有 Cindy 时的兜底**
 
 ```powershell
-Get-Content autopm.log -Tail 20                    # 看状态
-Stop-ScheduledTask airlink-autopm                  # 停
-Start-ScheduledTask airlink-autopm                 # 起
+python autopm.py --loop                             # 前台常驻
+powershell -ExecutionPolicy Bypass -File install_task.ps1   # Windows 计划任务 + 看门狗
 ```
+
+这条路径只是兼容选项：计划任务属于 OS 层，`install_task.ps1` 里已经处理了 72 小时执行上限和单实例，但任务与本仓库的部署是脱钩的，排查时容易忘掉它还在跑。
+
+## 运行模型
+
+一次运行只处理一个周期，然后进程退出：
+
+```
+读伯虎 PM2.5 ─┐
+              ├─→ 取 max → 对照阈值与迟滞 → 必要时调档 → 写 state.json → 退出
+读净化器状态 ─┘
+```
+
+跨周期需要的记忆全部落在 `state.json`：
+
+| 字段 | 含义 |
+|------|------|
+| `level` / `level_since` | 当前档位、该档位开始的时间（用于最小保持时间） |
+| `remote_helpable` / `isolated_since` | 两屋是否通风、隔离观察起点 |
+
+几个约定：
+
+- `.autopm.lock` 防止周期重叠；超过 240 秒的锁视为残留，自动清理
+- 净化器关机时它的 PM 读数不可信（报 0），此时不判定"本屋干净"、也不下发档位，只记录
+- 手动把档位设成自动化不管的值（1/3/5 档）时，程序回到最近的管理档并重置保持计时，不和你抢
+- 自动化跑在 Cindy 里，**Cindy 没运行时不会触发**；需要脱离 Cindy 常驻就用 `--loop`
 
 ## 踩过的坑（如果自己改代码，这几个值得知道）
 
 1. **计划任务默认 72 小时执行上限**。长时间运行的任务满 72 小时会被 Windows 静默杀掉（返回码
    `0x41306`），而且只配登录触发器的话再也不会自己起来。`install_task.ps1` 里把它设成无限，
-   并加了"每 5 分钟重复 + 单实例"当作看门狗——挂了 5 分钟内自动复活。
+   并加了"每 5 分钟重复 + 单实例"当作看门狗——挂了 5 分钟内自动复活。这也是优先用 Cindy
+   调度器的原因：周期由调度器管理，不会有被系统上限掐断的常驻进程。
 2. **`air_token` 的有效期远短于登录返回的 `expires_at`**（那是 `access_token` 的 60 天）。
    它过期后 JOIN 会被服务器拒绝（应答字节 `82 01`）。脚本每次启动和 JOIN 被拒时都会刷新一次。
 3. **`refresh_token` 是一次性的**，每用一次就轮换，所以刷新后必须立刻落盘；
