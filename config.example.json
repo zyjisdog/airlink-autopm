@@ -20,5 +20,6 @@
   },
   "give_up_s": 1800,
   "near_zero": 20,
-  "fast_give_up_s": 300
+  "fast_give_up_s": 300,
+  "hold_s": 82800
 }

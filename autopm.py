@@ -18,10 +18,12 @@ Rules (dual sensor):
   connected, stop following the monitor (resumes when the monitor drops)
 """
 import argparse
+import ctypes
 import datetime
 import json
 import logging
 import os
+import platform
 import sys
 import threading
 import time
@@ -45,6 +47,8 @@ UPMAX = T.get("up_max", 150)    # >150  -> gear 6 (max)
 DOWN4 = T.get("down_4", 125)    # <125  -> gear 4 (from 6)
 DOWN2 = T.get("down_2", 80)     # <80   -> gear 2 (from 4)
 INTERVAL = CFG.get("interval_s", 60)
+# hold mode: stay connected for this long, then exit cleanly so the next run takes over
+HOLD_SECONDS = int(CFG.get("hold_s", 23 * 3600))
 G2, G4, GMAX = 1, 3, 5          # 0-based indices into GEARS -> values 2/4/6
 MIN_HOLD = CFG.get("min_hold_s", 900)   # gear must run this long before downshift
 NEAR_ZERO = CFG.get("near_zero", 20)    # purifier room this clean -> nothing left to filter
@@ -151,28 +155,85 @@ def save_state(st):
     os.replace(tmp, STATE_PATH)
 
 
+def _pid_alive(pid):
+    """Is this pid still running? Used so a crashed run cannot leave a lock behind."""
+    if not pid:
+        return False
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if platform.system() == "Windows":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not h:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                return False
+            return code.value == STILL_ACTIVE
+        finally:
+            k32.CloseHandle(h)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+class LockBusy(RuntimeError):
+    """Another controller is alive and heartbeating; this run should skip quietly."""
+
+
 class CycleLock:
-    """Only one cycle may talk to the purifier at a time."""
+    """Only one process may talk to the purifier at a time.
+
+    The lock records its pid: if that process died (crash, kill, reboot) the lock is
+    taken over immediately instead of blocking the next scheduled run.
+    """
 
     def __init__(self, path, stale=240):
         self.path, self.stale, self.fd = path, stale, None
 
     def __enter__(self):
-        for _ in range(2):
+        for _ in range(3):
             try:
                 self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
                 os.write(self.fd, str(os.getpid()).encode())
                 return self
             except FileExistsError:
                 try:
+                    holder = int(open(self.path).read().strip() or 0)
+                except (OSError, ValueError):
+                    holder = 0
+                if holder and not _pid_alive(holder):
+                    log.warning("lock held by dead pid %s -> taking over", holder)
+                    self._steal()
+                    continue
+                try:
                     age = time.time() - os.path.getmtime(self.path)
                 except OSError:
                     continue
                 if age < self.stale:
-                    raise RuntimeError(f"previous cycle still running ({age:.0f}s)")
-                log.warning("stale lock (%ds) -> taking over", age)
-                os.unlink(self.path)
+                    raise LockBusy(f"controller already running (pid {holder}, alive, {age:.0f}s)")
+                log.warning("lock held by live pid %s but silent %ds -> taking over", holder, age)
+                self._steal()
         raise RuntimeError("could not acquire cycle lock")
+
+    def _steal(self):
+        try:
+            os.unlink(self.path)
+        except OSError:
+            pass
+
+    def touch(self):
+        try:
+            os.utime(self.path, None)
+        except OSError:
+            pass
 
     def __exit__(self, *exc):
         if self.fd is not None:
@@ -293,41 +354,45 @@ class Cycle:
         return eff
 
 
+def sample_cycle(cli, cyc, now):
+    """One decision cycle on an already-connected client. Returns a one-line summary."""
+    cli.got_state.clear()
+    cli.query_state()
+    if not cli.got_state.wait(12):
+        raise c352.ProtocolError("no state frame after query (device offline?)")
+    d = cli.dev
+    pm_dev = d.pm25 if d.pm25 is not None else 0
+    cur = cyc.sync(d.gear, now)
+    pm_bohu = bohu_pm25()
+    eff = cyc.control(pm_bohu, pm_dev, cur, now, dev_on=bool(d.on))
+
+    if cyc.action:
+        cli.set_mode(MODE_MANUAL)   # manual so the gear sticks; never powers on/off
+        cli.set_speed((G2, G4, GMAX)[cyc.action[1]])
+        log.info("gear command sent -> %s", LEVEL_NAME[cyc.action[1]])
+    cyc.work_server = list(cli.work_server) if cli.work_server else None
+    save_state(cyc.state())
+
+    summary = ("pm25 bohu=%s purifier=%s eff=%s follow=%s | purifier on=%s gear=%s%s"
+               % (pm_bohu, pm_dev, eff, "yes" if cyc.remote_helpable else "no",
+                  d.on, d.gear, "" if d.on else " (off: gear commands idle)"))
+    if cyc.action:
+        summary = "%s  %s -> %s" % (summary, LEVEL_NAME[cyc.action[0]],
+                                    LEVEL_NAME[cyc.action[1]])
+    log.info(summary)
+    return summary
+
+
 def run_once():
     """One control cycle. Returns a one-line summary for the automation history."""
     now = time.time()
     with CycleLock(LOCK_PATH):
-        st = load_state()
-        cyc = Cycle(st)
-        cached = st.get("work_server")
+        cyc = Cycle(load_state())
+        cached = cyc.work_server
         cli = build_client(tuple(cached) if cached else None)
         try:
             threading.Thread(target=cli.recv_loop, daemon=True).start()
-            cli.got_state.clear()
-            cli.query_state()
-            if not cli.got_state.wait(12):
-                raise c352.ProtocolError("no state frame after query (device offline?)")
-            d = cli.dev
-            pm_dev = d.pm25 if d.pm25 is not None else 0
-            cur = cyc.sync(d.gear, now)
-            pm_bohu = bohu_pm25()
-            eff = cyc.control(pm_bohu, pm_dev, cur, now, dev_on=bool(d.on))
-
-            if cyc.action:
-                cli.set_mode(MODE_MANUAL)   # manual so the gear sticks; never powers on/off
-                cli.set_speed((G2, G4, GMAX)[cyc.action[1]])
-                log.info("gear command sent -> %s", LEVEL_NAME[cyc.action[1]])
-            cyc.work_server = list(cli.work_server) if cli.work_server else None
-            save_state(cyc.state())
-
-            summary = ("pm25 bohu=%s purifier=%s eff=%s follow=%s | purifier on=%s gear=%s%s"
-                       % (pm_bohu, pm_dev, eff, "yes" if cyc.remote_helpable else "no",
-                          d.on, d.gear, "" if d.on else " (off: gear commands idle)"))
-            if cyc.action:
-                summary = "%s  %s -> %s" % (summary, LEVEL_NAME[cyc.action[0]],
-                                            LEVEL_NAME[cyc.action[1]])
-            log.info(summary)
-            return summary
+            return sample_cycle(cli, cyc, now)
         finally:
             try:
                 cli.close()
@@ -353,11 +418,69 @@ def run_loop():
         time.sleep(INTERVAL)
 
 
+RETRY_LIMIT = 12   # consecutive failed cycles before we hand back to the scheduler
+LOCK_STALE = 900  # a healthy holder touches the lock every 60s; 15 min of silence = hung
+
+
+def run_hold():
+    """Long run: hold ONE connection, one cycle per INTERVAL, until HOLD_SECONDS.
+
+    Rationale: a JOIN is a credential use. Re-joining every few minutes invites the
+    vendor's limits and token churn, so hold the session and let the scheduler be the
+    watchdog: if this process dies, the next cron tick starts a fresh one within a minute.
+    Returns (exit_code, last_summary, seconds_served).
+    """
+    started = time.time()
+    deadline = started + HOLD_SECONDS
+    log.info("autopm hold: >=%s->g4 >%s->g6 <%s->g4 <%s->g2, min_hold=%ss, sample=%ss, ttl=%ss",
+             UP4, UPMAX, DOWN4, DOWN2, MIN_HOLD, INTERVAL, HOLD_SECONDS)
+    last = "started"
+    with CycleLock(LOCK_PATH, stale=LOCK_STALE) as lock:
+        cyc = Cycle(load_state())
+        cli = None
+        failures = 0
+        while time.time() < deadline:
+            t0 = time.time()
+            try:
+                if cli is None:
+                    cached = cyc.work_server
+                    cli = build_client(tuple(cached) if cached else None)
+                    threading.Thread(target=cli.recv_loop, daemon=True).start()
+                last = sample_cycle(cli, cyc, time.time())
+                failures = 0
+            except Exception as e:
+                log.error("cycle failed (%s/%s): %r", failures + 1, RETRY_LIMIT, e)
+                try:
+                    if cli is not None:
+                        cli.close()
+                except Exception:
+                    pass
+                cli = None
+                failures += 1
+                if failures >= RETRY_LIMIT:
+                    log.error("giving up this hold after %s failures; scheduler will restart us",
+                              failures)
+                    return 1, last, time.time() - started
+                lock.touch()
+                time.sleep(min(60, 5 * failures))
+                continue
+            lock.touch()
+            time.sleep(max(0.0, INTERVAL - (time.time() - t0)))
+        if cli is not None:
+            try:
+                cli.close()
+            except Exception:
+                pass
+    return 0, last, time.time() - started
+
+
 def main():
     ap = argparse.ArgumentParser(description="Bohu PM2.5 -> 352 purifier linkage")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--once", action="store_true", help="run a single cycle (default)")
     mode.add_argument("--loop", action="store_true", help="stay resident, one cycle per interval")
+    mode.add_argument("--hold", action="store_true",
+                      help="long run: hold one connection for hold_s, then exit (scheduler is the watchdog)")
     ap.add_argument("--cindy", action="store_true",
                     help="talk the cindy-script/1 protocol (stdout = frames, logs = stderr)")
     a = ap.parse_args()
@@ -365,8 +488,23 @@ def main():
     if a.loop:
         run_loop()
         return
+    if a.hold:
+        try:
+            code, last, served = run_hold()
+        except LockBusy as e:
+            log.info("skip: %s", e)
+            if a.cindy:
+                emit_complete("skipped: %s" % e)
+            sys.exit(0)
+        if code == 0 and a.cindy:
+            emit_complete("held %s min on one connection, last: %s"
+                          % (int(served // 60), last))
+        sys.exit(code)
     try:
         summary = run_once()
+    except LockBusy as e:
+        summary = "skipped: %s" % e
+        log.info(summary)
     except Exception as e:
         log.exception("cycle failed")
         # exit non-zero (and no complete frame) so the host records this run as failed
