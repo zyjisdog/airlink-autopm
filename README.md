@@ -95,9 +95,13 @@ python discover_device.py
 | 执行方式 | 脚本（`executionMode: script`），不启动 Agent |
 | 命令 | `<python.exe> autopm.py --once --cindy` |
 | 工作目录 | 本仓库所在目录 |
-| 周期 | 每 1 分钟（`intervalMs: 60000`），下一次在上一次跑完后计时 |
+| 周期 | 每 3 分钟（`intervalMs: 180000`），下一次在上一次跑完后计时 |
 | 超时 | 110000 ms |
 | 需要的能力 | 无（`capabilities: []`，脚本自己访问网络，不向宿主要权限） |
+
+为什么是 3 分钟：伯虎本身约 6 分钟才上报一次云端，更密的轮询只是白花流量。
+
+工作服务器地址会缓存在 `state.json` 的 `work_server` 里，下一轮直连它，省掉一次和负载服务器的 TLS 握手；缓存失效时自动回退到完整发现流程，只多花一轮的失败重连。
 
 跑一次大约 1–3 秒，`--cindy` 会按 `cindy-script/1` 协议在 stdout 输出一行完成帧，摘要（两边读数、当前档位、是否发生了调档）会出现在 Cindy 的自动化运行记录里，例如：
 

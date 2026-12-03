@@ -113,25 +113,26 @@ def refresh_tokens():
         return False
 
 
-def build_client():
+def build_client(work_server=None):
     dev = c352.Device(
         mac=int(CFG["purifier_mac"].replace("-", "").replace(":", ""), 16),
         auth_code=int(CFG["auth_code"], 16),
         company_code=int(CFG["company_code"], 16),
         device_type=int(CFG["device_type"], 16))
-    cli = c352.Tcp352(CFG["token"], dev)
-    try:
-        cli.connect()
-    except c352.ProtocolError as e:
-        if "join refused" not in str(e):
-            raise
-        log.warning("join refused, refreshing token and retrying")
-        if not refresh_tokens():
-            raise
-        dev.idx = 0
-        cli = c352.Tcp352(CFG["token"], dev)
-        cli.connect()
-    return cli
+    for attempt in (0, 1):
+        cli = c352.Tcp352(CFG["token"], dev, work_server=work_server)
+        try:
+            cli.connect()
+            return cli
+        except c352.ProtocolError as e:
+            if "join refused" not in str(e) or attempt:
+                raise
+            log.warning("join refused, refreshing token and retrying")
+            if not refresh_tokens():
+                raise
+            work_server = None   # let the balance server pick a fresh one
+            dev.idx = 0
+    raise c352.ProtocolError("could not join after token refresh")
 
 
 def load_state():
@@ -190,6 +191,8 @@ class Cycle:
         self.level_since = state.get("level_since") or 0.0
         self.remote_helpable = state.get("remote_helpable", True)
         self.isolated_since = state.get("isolated_since")
+        ws = state.get("work_server")
+        self.work_server = tuple(ws) if ws else None
         self.just_gave_up = False
         self.action = None      # (from_level, to_level) when a gear change was sent
 
@@ -197,6 +200,7 @@ class Cycle:
         return {"level": self.level, "level_since": self.level_since,
                 "remote_helpable": self.remote_helpable,
                 "isolated_since": self.isolated_since,
+                "work_server": self.work_server,
                 "updated": datetime.datetime.now().isoformat(timespec="seconds")}
 
     def sync(self, gear, now):
@@ -295,7 +299,8 @@ def run_once():
     with CycleLock(LOCK_PATH):
         st = load_state()
         cyc = Cycle(st)
-        cli = build_client()
+        cached = st.get("work_server")
+        cli = build_client(tuple(cached) if cached else None)
         try:
             threading.Thread(target=cli.recv_loop, daemon=True).start()
             cli.got_state.clear()
@@ -312,6 +317,7 @@ def run_once():
                 cli.set_mode(MODE_MANUAL)   # manual so the gear sticks; never powers on/off
                 cli.set_speed((G2, G4, GMAX)[cyc.action[1]])
                 log.info("gear command sent -> %s", LEVEL_NAME[cyc.action[1]])
+            cyc.work_server = list(cli.work_server) if cli.work_server else None
             save_state(cyc.state())
 
             summary = ("pm25 bohu=%s purifier=%s eff=%s follow=%s | purifier on=%s gear=%s%s"

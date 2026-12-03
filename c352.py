@@ -142,9 +142,10 @@ class Device:
 class Tcp352:
     """Balance server -> work server -> join -> subscribe -> control."""
 
-    def __init__(self, token, device):
+    def __init__(self, token, device, work_server=None):
         self.token = token
         self.dev = device
+        self.work_server = work_server  # cached (ip, port); skips the balance round-trip
         self.sock = None
         self._hb_stop = threading.Event()
         self._hb = None
@@ -172,17 +173,35 @@ class Tcp352:
                 self.sock.close()
             except OSError:
                 pass
-        # 1. ask the balance server for a work server
+        # Try the cached work server first (one TLS handshake instead of two), then
+        # fall back to asking the balance server. A stale cache only costs one failed
+        # connect, so the fast path is always worth trying.
+        ladder = [self.work_server, None] if self.work_server else [None]
+        last_err = None
+        for cached in ladder:
+            try:
+                return self._join(cached)
+            except Exception as e:
+                last_err = e
+                if cached:
+                    self.work_server = None
+        raise last_err
+
+    def _discover_work_server(self):
+        """Ask the balance server where the work server is."""
         s = _ssl_sock(BALANCE_HOST, BALANCE_PORT)
-        s.sendall(frame(bytes([0x81]), idx=self._next_idx()))
-        f = read_frame(s)
-        if f[16] != 0x81:
+        try:
+            s.sendall(frame(bytes([0x81]), idx=self._next_idx()))
+            f = read_frame(s)
+        finally:
             s.close()
+        if f[16] != 0x81:
             raise ProtocolError(f"expect work-server response, cmd={f[16]:#x}")
-        ip = socket.inet_ntoa(f[17:21])
-        port = int.from_bytes(f[21:23], "big")
-        s.close()
-        # 2. join the work server with the air token
+        return socket.inet_ntoa(f[17:21]), int.from_bytes(f[21:23], "big")
+
+    def _join(self, cached):
+        ip, port = cached or self._discover_work_server()
+        # join the work server with the air token
         s = _ssl_sock(ip, port)
         tok = self.token.encode()
         payload = bytes([0x82, len(JOIN_CODE)]) + JOIN_CODE + bytes([0xFF, len(tok)]) + tok
@@ -192,7 +211,8 @@ class Tcp352:
             s.close()
             raise ProtocolError(f"join refused: {f.hex()}")
         self.sock = s
-        # 3. the app's join sequence; without 0x89/0x86 the device ignores control frames
+        self.work_server = (ip, port)
+        # the app's join sequence; without 0x89/0x86 the device ignores control frames
         self._hb_stop.clear()
         self._hb = threading.Thread(target=self._heartbeat, daemon=True)
         self._hb.start()

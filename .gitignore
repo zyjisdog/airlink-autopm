@@ -1,13 +1,12 @@
+
 # credentials and machine-specific data
-config.json
-autopm.log
-state.json
-.autopm.lock
-state.json.tmp
-
 # vendor key extracted from your own APK copy
-privkey.hex
 *.apk
-
-__pycache__/
 *.pyc
+.autopm.lock
+__pycache__/
+autopm.log
+config.json
+privkey.hex
+state.json
+state.json.tmp
