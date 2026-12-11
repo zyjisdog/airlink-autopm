@@ -6,7 +6,8 @@ the beat. Cindy's host starts it, watches the heartbeat, and restarts it if it
 dies (default: 5 restarts/hour, then a 30 min breaker).
 
 Protocol (cindy-script/1, resident dialect) -- stdout only carries frames:
-    {"type":"ready","lifecycle":"resident"}            once at startup
+    {"type":"ready","lifecycle":"resident","heartbeatIntervalMs":N}  once
+    {"type":"heartbeat","memoryBytes":N}              every N ms (N = negotiated)
     {"type":"event_result","seq":N,"ok":true,...}     answer to every event
     {"type":"call","capability":"state.set",...}      state -> Cindy's state store
     {"type":"complete",...}                           only when we choose to exit
@@ -14,7 +15,8 @@ stdin:
     {"type":"event",...}   manual "run now" (metadata.note) -- samples right away
     {"type":"stop",...}    host asks us to leave; we exit 0
 
-Heartbeats are sent by the host-side client, the script must not emit them.
+The ready frame must echo the negotiated heartbeatIntervalMs and we must emit
+heartbeat frames ourselves at that rate (host kills us at 60 s without them).
 Log lines go to autopm.log + stderr.
 """
 import json
@@ -25,6 +27,7 @@ import time
 import autopm
 
 CALL_TIMEOUT = 10
+HEARTBEAT_MS = 10000   # must match the schedule's resident.heartbeatIntervalMs
 
 
 def emit(frame):
@@ -112,9 +115,23 @@ class Controller:
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
     ctl = Controller()
     autopm.log.info("resident start: own loop every %ss, no cron", autopm.INTERVAL)
-    emit({"type": "ready", "lifecycle": "resident"})
+    emit({"type": "ready", "lifecycle": "resident",
+          "heartbeatIntervalMs": HEARTBEAT_MS})
+
+    def beater():
+        """Heartbeat frames keep the host's 60 s watchdog happy."""
+        while not stopping.wait(HEARTBEAT_MS / 1000):
+            try:
+                emit({"type": "heartbeat"})
+            except Exception:
+                return
 
     stopping = threading.Event()
     calls = {}          # call id -> threading.Event
@@ -144,6 +161,7 @@ def main():
                 return
 
     threading.Thread(target=sampler, daemon=True).start()
+    threading.Thread(target=beater, daemon=True).start()
 
     for line in sys.stdin:
         line = line.strip()
