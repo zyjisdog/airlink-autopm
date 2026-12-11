@@ -39,7 +39,8 @@ eff <  80   且当前是 4 档    -> 降到 2 档
 
 | 文件 | 用途 |
 |------|------|
-| `autopm.py` | 一次运行 = 一个控制周期：取两边读数、判定档位、下发指令、写状态与日志 |
+| `autopm.py` | 判定核心 + 两种运行入口：`--once` 单周期、`--hold` 长连接限时运行 |
+| `resident.py` | Cindy 常驻模式入口：进程不退出，事件驱动采样（推荐） |
 | `c352.py` | 352 云端协议实现（登录签名、TCP 控制通道、帧编解码） |
 | `login.py` | 一次性短信登录，把 token 写进 `config.json` |
 | `discover_device.py` | 一次性取出净化器的 `mac` / `authCode` / `companyCode` / `deviceType` |
@@ -88,32 +89,21 @@ python discover_device.py
 
 **4. 交给 Cindy 的自动化调度器（推荐）**
 
-`autopm.py --hold` 是主推模式：**一次运行里保持一条长连接**，每 60 秒采一次样，跑满 `hold_s`（默认 23 小时）后干净退出；调度器负责“进程死了就再拉起来”。在 Cindy 里建一条自动化，等价配置：
+推荐用 **resident（持续运行）模式**：Cindy 保持一个常驻进程、按心跳监控存活，崩溃自动重启、超限熔断；采样节奏由脚本自己控制（每 60 秒一次），一次 JOIN 保持一整天，凭据使用频率最低。在 Cindy 里建一条自动化，等价配置：
 
 | 字段 | 值 |
 |------|-----|
-| 执行方式 | 脚本（`executionMode: script`），不启动 Agent |
-| 命令 | `<python.exe> autopm.py --hold --cindy` |
+| 执行方式 | 脚本（`executionMode: script`） |
+| 运行方式 | `lifecycle: "resident"`（持续运行） |
+| 命令 | `<python.exe> resident.py` |
 | 工作目录 | 本仓库所在目录 |
-| 周期 | 每分钟（`cronExpr: * * * * *`, `intervalMs: 60000`） |
-| 超时 | 93600000 ms（26 小时，留出比 `hold_s` 更长的余量） |
-| 需要的能力 | 无（`capabilities: []`，脚本自己访问网络，不向宿主要权限） |
+| 周期 | 任意（resident 模式下 cron 只决定首次拉起时间，不决定频次） |
+| 心跳阈值 | 默认即可（10 秒间隔 / 60 秒超时 / 内存上限 256MB） |
+| 需要的能力 | 无（脚本自己访问网络） |
 
-**为什么是长运行而不是每分钟起一个新进程**：每次 JOIN 都是一次凭据使用，几十分钟一次地重新 JOIN／重新握手，容易撞上厂商的频率限制，也可能让 `air_token` 被提前作废。长连接把这些开销摊平到每天一次。
+`resident.py` 实现了 Cindy 常驻协议：启动后发 `ready` 帧、每周期发 `heartbeat`，收到 `stop` 帧优雅退出；宿主按心跳判定存活，异常自动重启（默认每小时最多 5 次，熔断冷却 30 分钟）。你也可以在 Cindy 里对这条自动化「立即运行」并附一句备注，脚本会立刻采样一次并把备注写进日志。
 
-调度的周期设成“每分钟”不是为了让脚本每分钟跑一趟，而是当**看门狗**：调度器实测是单飞的（上一轮还在跑就不会并发触发），所以正常运行时这一分钟一次的 cron 全部被跳过；一旦进程崩溃，下一分钟的 cron 就会在一分钟内拉起一个新的长运行。崩溃会记一次失败的运行，不会静默。
-
-`--once` 仍然保留，适合“想每几分钟独立判一次、不要长连接”的人；两种模式共用同一套判定逻辑和 `state.json`。
-
-工作服务器地址会缓存在 `state.json` 的 `work_server` 里，重连时直连它，省掉一次和负载服务器的 TLS 握手；缓存失效时自动回退到完整发现流程。
-
-`--cindy` 会按 `cindy-script/1` 协议在 stdout 输出完成帧，摘要出现在 Cindy 的自动化运行记录里：
-
-```
-held 1420 min on one connection, last: pm25 bohu=108 purifier=64 eff=108 follow=yes | purifier on=1 gear=4
-```
-
-脚本中途的每个周期都写在本目录的 `autopm.log`；连续失败 12 次（约 6 分钟）会主动退出，把重启交给调度器。
+日志仍然写在本目录的 `autopm.log`，每个采样周期一行。
 
 日志仍然写在本目录的 `autopm.log`。
 
@@ -128,11 +118,12 @@ powershell -ExecutionPolicy Bypass -File install_task.ps1   # Windows 计划任�
 
 ## 运行模型
 
-两种运行方式共用同一套判定：
+三种入口共用同一套判定核心（`Cycle`）与状态文件：
 
 ```
---hold（推荐）  一次运行 = 一条长连接 + 每 60 秒一个周期，跑满 hold_s 退出，调度器当看门狗
---once          一次运行 = 一个周期，然后退出
+resident.py（推荐）  进程常驻，事件/心跳驱动，Cindy 监控存活并自动重启
+autopm.py --hold    单进程限时长连接（hold_s，默认 23h），适合没有 resident 能力的调度器
+autopm.py --once    单周期即退，适合 cron 类调度器
 ```
 
 跨周期（以及跨进程）需要的记忆全部落在 `state.json`：
@@ -145,7 +136,7 @@ powershell -ExecutionPolicy Bypass -File install_task.ps1   # Windows 计划任�
 
 几个约定：
 
-- `.autopm.lock` 防止两个控制器同时说话：锁里记录 pid，持有者已死就立刻接管；持有者还活着但 **15 分钟心跳未更新**（锁 mtime）也视为卡死并接管；持有者健康则本轮安静跳过（退出码 0），不会刷失败记录
+- `.autopm.lock` 防止两个控制器同时说话：锁里记录 pid，持有者已死就立刻接管；持有者还活着但 **15 分钟心跳未更新**（锁 mtime）也视为卡死并接管；持有者健康则本轮安静跳过（resident 模式下在 `event_result` 里回报 skipped，退出码 0）
 - 净化器关机时它的 PM 读数不可信（报 0），此时不判定"本屋干净"、也不下发档位，只记录
 - 手动把档位设成自动化不管的值（1/3/5 档）时，程序回到最近的管理档并重置保持计时，不和你抢
 - 自动化跑在 Cindy 里，**Cindy 没运行时不会触发**；需要脱离 Cindy 常驻就用 `--loop`

@@ -32,6 +32,8 @@ import requests
 
 import c352
 
+# autopm.py's module-level logging writes to autopm.log + stderr; resident.py reuses it
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE, "config.json")
 STATE_PATH = os.path.join(BASE, "state.json")
@@ -362,23 +364,42 @@ def sample_cycle(cli, cyc, now):
         raise c352.ProtocolError("no state frame after query (device offline?)")
     d = cli.dev
     pm_dev = d.pm25 if d.pm25 is not None else 0
+    cyc.action = None                       # this cycle starts with no pending change
     cur = cyc.sync(d.gear, now)
     pm_bohu = bohu_pm25()
     eff = cyc.control(pm_bohu, pm_dev, cur, now, dev_on=bool(d.on))
 
+    outcome = ""
     if cyc.action:
         cli.set_mode(MODE_MANUAL)   # manual so the gear sticks; never powers on/off
         cli.set_speed((G2, G4, GMAX)[cyc.action[1]])
         log.info("gear command sent -> %s", LEVEL_NAME[cyc.action[1]])
+        want = (2, 4, 6)[cyc.action[1]]
+        # read back: a gear frame can lag behind, or the device may refuse
+        time.sleep(1.2)
+        cli.got_state.clear()
+        cli.query_state()
+        if cli.got_state.wait(6):
+            got = cli.dev.gear
+            if got == want:
+                outcome = " (confirmed)"
+            else:
+                outcome = " (NOT applied, device still in gear %s)" % got
+                log.warning("device did not take %s: still in gear %s",
+                            LEVEL_NAME[cyc.action[1]], got)
+                cyc.level = GEAR_LEVEL.get(got, cyc.level)
+                cyc.level_since = time.time()
+        else:
+            outcome = " (no read-back frame)"
+            log.warning("no state frame after gear command; cannot confirm")
     cyc.work_server = list(cli.work_server) if cli.work_server else None
     save_state(cyc.state())
 
     summary = ("pm25 bohu=%s purifier=%s eff=%s follow=%s | purifier on=%s gear=%s%s"
                % (pm_bohu, pm_dev, eff, "yes" if cyc.remote_helpable else "no",
                   d.on, d.gear, "" if d.on else " (off: gear commands idle)"))
-    if cyc.action:
-        summary = "%s  %s -> %s" % (summary, LEVEL_NAME[cyc.action[0]],
-                                    LEVEL_NAME[cyc.action[1]])
+    if outcome:
+        summary = "%s%s" % (summary, outcome)
     log.info(summary)
     return summary
 
